@@ -27,7 +27,7 @@ def _parse_timestamp(ts):
         return 0.0
 
 
-def _extract_mobi_loc(obj, depth=0):
+def _extract_mobi_filepos(obj, depth=0):
     if depth > 4 or obj is None:
         return None
     if isinstance(obj, dict):
@@ -35,10 +35,10 @@ def _extract_mobi_loc(obj, depth=0):
         if isinstance(pos, str):
             m = FILEPOS_RE.search(pos)
             if m:
-                return f"loc {m.group(1)}"
+                return m.group(1)
         for val in obj.values():
             if isinstance(val, (dict, list)):
-                found = _extract_mobi_loc(val, depth + 1)
+                found = _extract_mobi_filepos(val, depth + 1)
                 if found:
                     return found
     elif isinstance(obj, list):
@@ -48,7 +48,7 @@ def _extract_mobi_loc(obj, depth=0):
         ]
         last_reads.sort(key=lambda item: _parse_timestamp(item.get("timestamp")), reverse=True)
         for item in last_reads + obj:
-            found = _extract_mobi_loc(item, depth + 1)
+            found = _extract_mobi_filepos(item, depth + 1)
             if found:
                 return found
     return None
@@ -152,25 +152,7 @@ class DiscordRPCAction(InterfaceAction):
         text = str(val).strip()
         return text or None
 
-    def _custom_progress_for_book(self, mi):
-        cur_page = self._get_field(mi, "#page")
-        total_pages = self._get_field(mi, "#pages") or self._get_field(mi, "pages")
-
-        if cur_page and total_pages:
-            return f"p. {cur_page} / {total_pages}"
-        if cur_page:
-            return f"p. {cur_page}"
-
-        for attr in ("#progress", "#read_progress"):
-            val = self._get_field(mi, attr)
-            if val:
-                return val if val.endswith("%") else f"{val}%"
-
-        if total_pages:
-            return f"p. {total_pages}"
-        return None
-
-    def _mobi_loc_fallback(self, db, book_id, mi):
+    def _mobi_filepos_for_book(self, book_id, mi):
         annots_dir = Path(config_dir) / "viewer" / "annots"
         if not annots_dir.is_dir():
             return None
@@ -182,19 +164,66 @@ class DiscordRPCAction(InterfaceAction):
 
         try:
             files = sorted(
-                annots_dir.glob("*.json"),
+                annots_dir.rglob("*.json"),
                 key=lambda p: p.stat().st_mtime,
                 reverse=True,
             )
             for path in files:
                 raw = path.read_text(encoding="utf-8", errors="ignore")
-                low = f"{path.name}".lower() + " " + raw[:1024].lower()
+                low = f"{path.parent.name}/{path.name}".lower() + " " + raw[:2048].lower()
                 if any(n in low for n in needles):
-                    loc = _extract_mobi_loc(json.loads(raw))
-                    if loc:
-                        return loc
+                    pos = _extract_mobi_filepos(json.loads(raw))
+                    if pos:
+                        return pos
         except Exception:
             return None
+        return None
+
+    def _estimate_mobi_page(self, db, book_id, filepos_str, total_pages):
+        try:
+            pos = int(filepos_str)
+            total = int(total_pages)
+            if pos <= 0 or total <= 0:
+                return None
+            book_path = None
+            for fmt in ("MOBI", "AZW3", "AZW"):
+                try:
+                    book_path = db.new_api.format_abspath(book_id, fmt)
+                except Exception:
+                    book_path = None
+                if book_path:
+                    break
+            if not book_path:
+                return None
+            size = Path(book_path).stat().st_size
+            if size <= 0:
+                return None
+            est = max(1, min(total, round((pos / size) * total)))
+            return f"~p. {est} / {total}"
+        except Exception:
+            return None
+
+    def _progress_for_book(self, db, book_id, mi):
+        cur_page = self._get_field(mi, "#page")
+        total_pages = self._get_field(mi, "#pages") or self._get_field(mi, "pages")
+        pct = self._get_field(mi, "#progress") or self._get_field(mi, "#read_progress")
+
+        if cur_page and total_pages:
+            return f"p. {cur_page} / {total_pages}"
+        if cur_page:
+            return f"p. {cur_page}"
+        if pct:
+            return pct if pct.endswith("%") else f"{pct}%"
+
+        filepos = self._mobi_filepos_for_book(book_id, mi)
+        if filepos:
+            est = self._estimate_mobi_page(db, book_id, filepos, total_pages)
+            if est:
+                return est
+            return f"loc {filepos}"
+
+        if total_pages:
+            return f"{total_pages} pp."
         return None
 
     def _current_book_presence(self):
@@ -219,10 +248,7 @@ class DiscordRPCAction(InterfaceAction):
             if authors:
                 parts.append(f"by {', '.join(authors)}")
 
-            progress = (
-                self._custom_progress_for_book(mi)
-                or self._mobi_loc_fallback(db, book_id, mi)
-            )
+            progress = self._progress_for_book(db, book_id, mi)
             if progress:
                 parts.append(progress)
 
